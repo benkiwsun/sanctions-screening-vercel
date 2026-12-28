@@ -280,12 +280,23 @@ def get_sync_time() -> str:
 # =========================
 # 2) Conclusion rating (shared with UI)
 # =========================
-def rate_conclusion(max_score: Optional[float], hit_count: int) -> Dict[str, str]:
+def is_uflpa_only(results_df: pd.DataFrame) -> bool:
+    """精确命中只来自 UFLPA 清单（后果是禁止输美，并非交易制裁）；其他名单只要有 90 分以上的命中就不算"""
+    strong = results_df[results_df["Score"] >= 90]
+    return not strong.empty and strong["Source_Agency"].astype(str).str.contains("UFLPA", regex=False).all()
+
+
+def rate_conclusion(max_score: Optional[float], hit_count: int, uflpa_only: bool = False) -> Dict[str, str]:
     """Map the top score to a rating level + human-readable conclusion."""
     if max_score is None:
         return {
             "level": "clear",
             "conclusion": "系统结论：未命中，建议放行",
+        }
+    if max_score == 100 and uflpa_only:
+        return {
+            "level": "hit",
+            "conclusion": "系统结论：命中涉疆法案（UFLPA）清单，禁止输美，请注意！",
         }
     if max_score == 100:
         return {
@@ -407,7 +418,7 @@ def screen(query: str, threshold: int = 90) -> Dict[str, Any]:
     results_df = results_df.head(10)
     max_score = float(results_df["Score"].max())
     hit_count = int(len(results_df))
-    rating = rate_conclusion(max_score, hit_count)
+    rating = rate_conclusion(max_score, hit_count, is_uflpa_only(results_df))
 
     return {
         **base,

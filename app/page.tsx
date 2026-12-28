@@ -23,6 +23,14 @@ const REPORT_LABELS: Record<ScreeningLevel, string> = {
   empty_query: "下载 JPG 留痕报告",
 };
 
+// 只命中 UFLPA 时后端返回专门的结论，按钮文字与之保持一致
+function reportLabel(result: ScreeningResult): string {
+  if (result.level === "hit" && result.conclusion.includes("UFLPA")) {
+    return "下载 JPG 留痕报告 (命中 UFLPA，禁止输美)";
+  }
+  return REPORT_LABELS[result.level];
+}
+
 export default function Home() {
   const [query, setQuery] = useState("");
   const [threshold, setThreshold] = useState(90);
@@ -93,7 +101,7 @@ export default function Home() {
           {hasResults && <ResultsTable results={result.results} />}
 
           <div className="actions">
-            <AuditReport result={result} buttonLabel={REPORT_LABELS[result.level]} />
+            <AuditReport result={result} buttonLabel={reportLabel(result)} />
           </div>
 
           {hasResults && (
