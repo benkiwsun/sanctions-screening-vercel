@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -75,6 +76,61 @@ def extract_mmsi(text: str) -> str:
         return ""
     m = MMSI_TOKEN_RE.search(str(text))
     return m.group(1) if m else ""
+
+
+# =========================
+# 名称匹配（忽略标点、空格、全角/半角差异）
+# =========================
+def _norm_name(text: str) -> str:
+    """'Huawei  Technologies Co.,Ltd.' -> 'HUAWEI TECHNOLOGIES CO LTD'；分号是别名分隔符，予以保留"""
+    text = unicodedata.normalize("NFKC", str(text)).upper().replace(";", " ; ")
+    return " ".join(re.sub(r"[^\w;]|_", " ", text).split())
+
+def _add_match_columns(df: pd.DataFrame) -> pd.DataFrame:
+    df["__norm_text"] = [_norm_name(t) for t in df["__search_text"]]
+    df["__compact_text"] = [t.replace(" ", "") for t in df["__norm_text"]]
+    return df
+
+def match_names(df: pd.DataFrame, q_up: str, threshold: int) -> pd.DataFrame:
+    """包含匹配 + 模糊匹配，返回得分最高的 10 条"""
+    q_norm = " ".join(_norm_name(q_up).replace(";", " ").split())
+    q_key = q_norm.replace(" ", "")
+
+    # 轨 1：包含匹配。原文包含，或忽略标点、空格后包含
+    mask = df["__search_text"].astype(str).str.contains(re.escape(q_up), na=False).to_numpy(dtype=bool).copy()
+    if q_key:
+        pattern = " ?".join(map(re.escape, q_key))
+        if re.search("[A-Z0-9]", q_key):  # 英文须对齐单词边界，避免跨单词拼出误命中
+            pattern = r"(?<!\S)" + pattern + r"(?!\S)"
+        pattern = re.compile(pattern)
+        norm_texts = df["__norm_text"].tolist()
+        for i, compact in enumerate(df["__compact_text"].tolist()):
+            if not mask[i] and q_key in compact:
+                mask[i] = q_norm in norm_texts[i] or pattern.search(norm_texts[i]) is not None
+
+    scores = {}
+    names, aliases = df["Name"].tolist(), df["Aliases"].tolist()
+    for i in mask.nonzero()[0].tolist():
+        full_names = [str(names[i])] + str(aliases[i]).split(";")
+        exact = any(q_up == n.strip() or (q_key and q_key == _norm_name(n).replace(" ", "")) for n in full_names)
+        scores[i] = 100.0 if exact else 99.0
+
+    # 轨 2：模糊匹配。原文与去标点文本各算一次，取高分
+    fuzzy = {}
+    for query, column in ((q_up, "__search_text"), (q_norm, "__norm_text")):
+        if query:
+            for _, score, i in process.extract(query, df[column].astype(str).tolist(), scorer=fuzz.WRatio,
+                                               limit=15, score_cutoff=threshold):
+                if i not in scores:
+                    fuzzy[i] = max(fuzzy.get(i, 0.0), round(score, 1))
+    scores.update(fuzzy)
+
+    top = sorted(scores, key=lambda i: -scores[i])[:10]
+    if not top:
+        return pd.DataFrame()
+    result = df.iloc[top].drop(columns=["__norm_text", "__compact_text"]).copy()
+    result["Score"] = [scores[i] for i in top]
+    return result
 
 
 def _candidate_paths(file_name: str) -> List[Path]:
@@ -166,7 +222,7 @@ def _build_dataframe() -> pd.DataFrame:
         df["Name"] + " ; " + df["Aliases"] + " ; " + df["Details"]
     ).astype(str).str.upper()
 
-    return df
+    return _add_match_columns(df)
 
 
 _DF: Optional[pd.DataFrame] = None
@@ -333,45 +389,7 @@ def screen(query: str, threshold: int = 90) -> Dict[str, Any]:
 
     # ----- Engine 2: name "contains + fuzzy" dual track -----
     if results_df.empty:
-        matched_rows: List[pd.Series] = []
-        existing_indices: set = set()
-
-        # Track 1: substring (contains) match
-        mask_contains = df["__search_text"].astype(str).str.contains(re.escape(q_up), na=False)
-        hit_contains = df[mask_contains]
-        if not hit_contains.empty:
-            for idx, row in hit_contains.iterrows():
-                row_copy = row.copy()
-                exact_name = str(row.get("Name", "")).strip()
-                aliases = [a.strip() for a in str(row.get("Aliases", "")).split(";")]
-                if q_up == exact_name or q_up in aliases:
-                    row_copy["Score"] = 100.0
-                else:
-                    row_copy["Score"] = 99.0
-                matched_rows.append(row_copy)
-                existing_indices.add(idx)
-
-        # Track 2: rapidfuzz fuzzy match
-        candidates = df["__search_text"].astype(str).tolist()
-        matches = process.extract(
-            q_up,
-            candidates,
-            scorer=fuzz.WRatio,
-            limit=15,
-            score_cutoff=threshold,
-        )
-        if matches:
-            for m in matches:
-                row_index = m[2]
-                if row_index not in existing_indices:
-                    row_copy = df.iloc[row_index].copy()
-                    row_copy["Score"] = round(m[1], 1)
-                    matched_rows.append(row_copy)
-                    existing_indices.add(row_index)
-
-        if matched_rows:
-            results_df = pd.DataFrame(matched_rows)
-            results_df = results_df.sort_values(by="Score", ascending=False).head(10)
+        results_df = match_names(df, q_up, threshold)
 
     # ----- Result assembly -----
     if results_df.empty:
