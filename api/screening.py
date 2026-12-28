@@ -296,7 +296,7 @@ def rate_conclusion(max_score: Optional[float], hit_count: int, uflpa_only: bool
     if max_score == 100 and uflpa_only:
         return {
             "level": "hit",
-            "conclusion": "系统结论：命中涉疆法案（UFLPA）清单，禁止输美，请注意！",
+            "conclusion": "系统结论：命中美国 UFLPA 清单，禁止输美，请注意！",
         }
     if max_score == 100:
         return {
