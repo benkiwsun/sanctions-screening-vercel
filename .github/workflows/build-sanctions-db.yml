@@ -41,6 +41,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add global_sanctions_database.csv
+          date -u +%Y-%m-%dT%H:%M:%SZ > sync_time.txt
+          git add global_sanctions_database.csv sync_time.txt
           git diff --cached --quiet || git commit -m "Update global_sanctions_database.csv"
           git push

@@ -36,6 +36,7 @@ CHINA_CSV_URL = "https://raw.githubusercontent.com/benkiwsun/sanctions-screening
 
 GLOBAL_CSV_NAME = "global_sanctions_database.csv"
 CHINA_CSV_NAME = "china_mfa_sanctions_database.csv"
+SYNC_TIME_NAME = "sync_time.txt"  # UTC time of the last successful fetch, written by the workflows
 
 # Columns we always guarantee exist on the working DataFrame.
 ENSURE_COLS = ["Aliases", "Programs", "Country", "Source_Agency", "Type", "Details", "IMO", "MMSI"]
@@ -198,7 +199,18 @@ def get_source_counts() -> Dict[str, int]:
 
 
 def get_sync_time() -> str:
-    """Beijing-time mtime of the global DB (falls back to now)."""
+    """Beijing time of the last successful data fetch.
+
+    Vercel resets bundled files' mtime to a fixed 2018 date, so the workflows
+    record the time in SYNC_TIME_NAME; mtime is only the local-dev fallback.
+    """
+    stamp = _local_path(SYNC_TIME_NAME)
+    try:
+        if stamp is not None:
+            utc = datetime.fromisoformat(stamp.read_text().strip().replace("Z", "+00:00"))
+            return utc.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
     local = _local_path(GLOBAL_CSV_NAME)
     try:
         if local is not None:

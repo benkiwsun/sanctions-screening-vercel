@@ -122,131 +122,29 @@ def _make_blob(df: pd.DataFrame) -> pd.Series:
 # =====================================================================
 # USA CSL 抓取函数
 # =====================================================================
+CSL_BASE_URL = "https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated"
+
 def fetch_usa_csl(session: requests.Session) -> pd.DataFrame:
-    print("📥 正在下载 USA Consolidated Screening List (CSL) - 多重备用方案...")
-    
-    # 方案1: 官方API (分页获取)
-    def try_api_method():
-        print("🔄 尝试方案1: 官方CSL API分页获取...")
-        try:
-            from urllib.parse import urlencode
-        except ImportError:
-            print("  无法导入urlencode，跳过API方案")
-            return None
-            
-        base_url = "https://api.trade.gov/consolidated_screening_list/search"
-        all_records = []
-        offset = 0
-        size = 100
-        
-        while True:
-            params = {
-                'size': size,
-                'offset': offset,
-                'api_key': ''
-            }
-            
-            try:
-                url = f"{base_url}?{urlencode(params)}"
-                resp = session.get(url, timeout=60, verify=True)
-                resp.raise_for_status()
-                
-                data = resp.json()
-                results = data.get('results', [])
-                
-                if not results:
-                    break
-                    
-                all_records.extend(results)
-                print(f"  已获取 {len(all_records)} 条记录...")
-                
-                total = data.get('total', 0)
-                if len(all_records) >= total or len(results) < size:
-                    break
-                    
-                offset += size
-                time.sleep(0.5)
-                
-            except Exception as e:
-                print(f"  API方案失败: {e}")
-                return None
-                
-        return all_records if all_records else None
+    """美国综合筛查名单（OFAC SDN/SSI/CMIC、BIS 实体清单/DPL/UVL/MEU、国务院 DTC 等）。
+    官方下载页：https://www.trade.gov/consolidated-screening-list"""
+    print("📥 正在下载 USA Consolidated Screening List (CSL)...")
 
-    # 方案2: 静态JSON文件
-    def try_static_json_method():
-        print("🔄 尝试方案2: 静态JSON文件...")
-        json_urls = [
-            "https://api.trade.gov/static/consolidated_screening_list/consolidated.json",
-            "https://api.trade.gov/static/consol_screening_list/consolidated.json", 
-            "https://www.trade.gov/consolidated-screening-list/consolidated.json",
-            "https://data.commerce.gov/api/views/consolidated-screening-list.json"
-        ]
-        
-        for url in json_urls:
-            try:
-                print(f"  尝试URL: {url}")
-                resp = session.get(url, timeout=60, verify=False)
-                resp.raise_for_status()
-                
-                content_type = resp.headers.get('content-type', '').lower()
-                if 'json' not in content_type and not url.endswith('.json'):
-                    continue
-                    
-                data = resp.json()
-                results = data.get('results', data)
-                
-                if isinstance(results, list) and results:
-                    print(f"  ✅ 成功获取 {len(results)} 条记录")
-                    return results
-                    
-            except Exception as e:
-                print(f"  URL失败 {url}: {e}")
-                continue
-                
-        return None
+    try:
+        content, _ = _download_bytes(session, CSL_BASE_URL + ".json", "CSL JSON")
+        data = json.loads(content)
+        records, total = data.get("results") or [], data.get("total")
+        if not records or (total and len(records) != int(total)):
+            raise RuntimeError(f"JSON 不完整：{len(records)} / {total}")
+        print(f"  ✅ JSON 成功获取 {len(records)} 条记录")
+        return process_csl_records(records)
+    except Exception as e:
+        print(f"  JSON 失败，改用 CSV: {e}")
 
-    # 方案3: CSV格式下载
-    def try_csv_method():
-        print("🔄 尝试方案3: CSV格式下载...")
-        csv_urls = [
-            "https://api.trade.gov/static/consolidated_screening_list/consolidated.csv",
-            "https://www.trade.gov/consolidated-screening-list/consolidated.csv"
-        ]
-        
-        for url in csv_urls:
-            try:
-                print(f"  尝试CSV: {url}")
-                df = _download_csv_to_df(session, url, "CSL CSV", timeout=60, verify=False)
-                if not df.empty:
-                    print(f"  ✅ CSV成功获取 {len(df)} 行")
-                    return df
-            except Exception as e:
-                print(f"  CSV失败 {url}: {e}")
-                continue
-        return None
-
-    # 依次尝试各种方案
-    methods = [
-        ("API分页", try_api_method),
-        ("静态JSON", try_static_json_method), 
-        ("CSV下载", try_csv_method)
-    ]
-    
-    for method_name, method_func in methods:
-        try:
-            result = method_func()
-            if result is not None:
-                if isinstance(result, pd.DataFrame):
-                    return process_csl_dataframe(result)
-                else:
-                    return process_csl_records(result)
-        except Exception as e:
-            print(f"❌ {method_name}方案完全失败: {e}")
-            continue
-    
-    print("❌ 所有CSL获取方案均失败")
-    return _empty_standard_df()
+    df = _download_csv_to_df(session, CSL_BASE_URL + ".csv", "CSL CSV")
+    if df.empty:
+        raise RuntimeError("CSL 的 JSON 与 CSV 均未取得数据")
+    print(f"  ✅ CSV 成功获取 {len(df)} 行")
+    return process_csl_dataframe(df)
 
 def process_csl_records(records):
     """处理CSL JSON记录数据 - 保留全量"""
@@ -254,6 +152,8 @@ def process_csl_records(records):
     
     processed_records = []
     for idx, item in enumerate(records):
+        # 官方数据用 null 表示空值；去掉后走各字段默认值，避免写入文字 "None"
+        item = {k: v for k, v in item.items() if v is not None}
         # 更宽松的名称获取策略
         name = str(item.get('name', '')).strip()
         
@@ -309,8 +209,8 @@ def process_csl_records(records):
         if isinstance(ids, list):
             for i in ids:
                 type_ = str(i.get('type', '')).strip()
-                num = str(i.get('number', '')).strip()
-                issue = str(i.get('country', '')).strip()
+                num = str(i.get('number') or '').strip()
+                issue = str(i.get('country') or '').strip()
                 id_val = f"{type_}: {num} {issue}".strip(" :")
                 if id_val:
                     id_list.append(id_val)
@@ -330,19 +230,19 @@ def process_csl_records(records):
         if not isinstance(pob, list): pob = [str(pob)]
         pob_str = " ; ".join(filter(None, pob))
         
-        nats = item.get('nationalities', item.get('citizenships', []))
+        nats = item.get('nationalities') or item.get('citizenships') or []
         if not isinstance(nats, list): nats = [str(nats)]
         nat_str = " ; ".join(filter(None, nats))
         
         # 生成唯一的原始记录ID
-        raw_id = f"CSL_{source}_{idx}_{hash(str(item))}"
+        raw_id = f"CSL_{source}_{item.get('id', idx)}"
         
         processed_records.append({
             "Name": name,
             "Aliases": alt_str,
             "Type": "实体/个人/船舶",
             "Programs": f"US ({source}) - {prog_str}".strip(" -"),
-            "Country": country or nat_str,
+            "Country": country or nat_str or str(item.get('country') or item.get('vessel_flag') or '').strip(),
             "Details": str(item.get('title', '')).strip(),
             "IMO": imo,
             "MMSI": mmsi,
@@ -372,29 +272,36 @@ def process_csl_records(records):
     return out
 
 def process_csl_dataframe(df):
-    """处理CSL CSV数据"""
+    """处理CSL CSV数据（JSON 不可用时的备用方案）"""
     print(f"🔄 正在处理 {len(df)} 条CSL CSV记录...")
-    # 简化处理，直接转换为标准格式
+    df = _norm_df(df)
+    empty = pd.Series("", index=df.index)
+    col = lambda name: df[name] if name in df.columns else empty
+    source = col("source")
+    nationality = col("nationalities").where(col("nationalities") != "", col("citizenships"))
     out = pd.DataFrame({
-        "Name": df.get("name", ""),
-        "Aliases": "",
+        "Name": col("name"),
+        "Aliases": col("alt_names"),
         "Type": "实体/个人/船舶",
-        "Programs": "US - CSL",
-        "Country": "",
-        "Details": "",
+        "Programs": ("US (" + source + ") - " + col("programs")).str.strip(" -"),
+        "Country": nationality.where(nationality != "", col("vessel_flag")),
+        "Details": col("title"),
         "IMO": "",
         "MMSI": "",
         "Source_Agency": "USA - Consolidated Screening List",
-        "Source_List": "CSL",
-        "UID": df.get("entity_number", ""),
-        "DOB": "",
-        "POB": "",
-        "Nationality": "",
-        "Addresses": "",
-        "Identifiers": "",
-        "Remarks": "",
-        "Raw_Record_ID": df.index.map(lambda x: f"CSL_CSV_{x}"),
+        "Source_List": source,
+        "UID": col("entity_number"),
+        "DOB": col("dates_of_birth"),
+        "POB": col("places_of_birth"),
+        "Nationality": nationality,
+        "Addresses": col("addresses"),
+        "Identifiers": col("ids"),
+        "Remarks": col("remarks"),
+        "Raw_Record_ID": "CSL_" + source + "_" + col("_id"),
     })
+    blob = _make_blob(out)
+    out["IMO"] = blob.apply(extract_imo)
+    out["MMSI"] = blob.apply(extract_mmsi)
     return _norm_df(out)
 
 # =====================================================================
@@ -695,7 +602,7 @@ def fetch_eu_consolidated(session: requests.Session) -> pd.DataFrame:
 # =====================================================================
 def main():
     session = make_session()
-    strict = os.getenv("STRICT", "0").strip().lower() in ("1", "true", "yes")
+    strict = os.getenv("STRICT", "1").strip().lower() in ("1", "true", "yes")
 
     print("🚀 开始构建全球制裁数据库 (USA-CSL + UK + UN + EU) - 完全全量数据模式...")
     frames = {}
@@ -732,9 +639,9 @@ def main():
     if missing:
         msg = "数据源抓取为空：" + ", ".join(missing)
         if strict:
-            raise RuntimeError("STRICT=1，已中止生成 global_sanctions_database.csv：" + msg)
+            raise RuntimeError("已中止生成（保留上一份数据） global_sanctions_database.csv：" + msg)
         else:
-            print("⚠️ " + msg + "。STRICT!=1，将继续生成（部分数据）CSV。")
+            print("⚠️ " + msg + "。STRICT=0，将继续生成（部分数据）CSV。")
 
     print("🔄 正在清洗、合并并标准化字段（完全全量保留模式 - 无去重）...")
 
