@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import io
 import pandas as pd
 import requests
@@ -305,6 +306,95 @@ def process_csl_dataframe(df):
     return _norm_df(out)
 
 # =====================================================================
+# 1b. USA - UFLPA Entity List（涉疆法案实体清单，DHS；不在 CSL 汇总名单内）
+# =====================================================================
+UFLPA_URL = "https://www.dhs.gov/uflpa-entity-list"
+UFLPA_MIN_ENTITIES = 150  # 2026-10-29 为 190 家；明显偏少说明网页改版或内容不完整
+UFLPA_ALIAS_RE = re.compile(r"^(?:and|including|also|formerly|previously|a/?k/?a|f/?k/?a)\b", re.I)
+UFLPA_SUFFIX_RE = re.compile(r"\s*,?\s+and\s+(?:its\s+)?(?:subsidiaries|subordinate\b.*|affiliated\b.*|\w+\s+subsidiaries)$", re.I)
+
+def _split_uflpa_name(text):
+    """把 "A Co., Ltd. (also known as B; and C) and subsidiaries" 拆成 名称、别名、附注"""
+    name, aliases, depth, start = "", [], 0, 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+            if depth == 0:
+                inner = text[start + 1:i].strip()
+                if UFLPA_ALIAS_RE.match(inner):
+                    for part in re.split(r"\s*;\s*|\s+(?=and\s+(?:also|formerly|previously)\s+known\s+as\b)", inner):
+                        part = re.sub(r"^and\s+", "", part.strip(), flags=re.I)
+                        part = re.sub(r"^(?:including\s+)?(?:\w+\s+)?alias(?:es)?\s*:\s*", "", part, flags=re.I)
+                        part = re.sub(r"^(?:also|formerly|previously)(?:\s+(?:and|or)\s+\w+)?\s+known\s+as:?\s+", "", part, flags=re.I)
+                        aliases.append(part.strip(" ,"))
+                elif re.fullmatch(r"[A-Z]{3,6}", inner):  # 缩写，如 (XPCC)
+                    aliases.append(inner)
+                else:  # 名称本身的括号，如 (Shanshan)
+                    name += text[start:i + 1]
+        elif depth == 0:
+            name += ch
+    if depth:
+        raise RuntimeError(f"UFLPA 名称括号不配对：{text}")
+    name = re.sub(r"\s+", " ", name).strip()
+    suffix = UFLPA_SUFFIX_RE.search(name)
+    note = suffix.group(0).strip(" ,").lower() if suffix else ""
+    if suffix:
+        name = name[:suffix.start()].strip()
+    return name, [a for a in aliases if a], note
+
+def fetch_usa_uflpa(session: requests.Session) -> pd.DataFrame:
+    """官网按法案条款分成几张表，同一企业可能重复出现；这里每家企业合并为一条。"""
+    print("📥 正在下载 USA UFLPA Entity List (DHS)...")
+    page, _ = _download_text(session, UFLPA_URL, "UFLPA Entity List")
+    return process_uflpa_html(page)
+
+def process_uflpa_html(page):
+    def plain(fragment):
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+
+    entities = {}
+    for table in re.finditer(r"<table\b.*?</table>", page, re.S | re.I):
+        rows = [[plain(c) for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row, re.S | re.I)]
+                for row in re.findall(r"<tr\b.*?</tr>", table.group(0), re.S | re.I)]
+        if not rows or "entity" not in " ".join(rows[0]).lower():
+            continue
+        sections = re.findall(r"2\s*\(d\)\s*\(2\)\s*\(B\)\s*\(([ivx]+)\)", plain(page[:table.start()]))
+        section = f"Sec. 2(d)(2)(B)({sections[-1]})" if sections else ""
+        for cells in rows[1:]:
+            if len(cells) < 2 or not cells[0]:
+                continue
+            name, aliases, note = _split_uflpa_name(cells[0])
+            e = entities.setdefault(re.sub(r"[^A-Z0-9]", "", name.upper()),
+                                    {"name": name, "aliases": [], "sections": [], "dates": [], "notes": []})
+            e["aliases"] += [a.upper() for a in aliases]
+            e["sections"].append(section)
+            e["dates"].append(cells[1])
+            e["notes"].append(note)
+
+    if len(entities) < UFLPA_MIN_ENTITIES:
+        raise RuntimeError(f"UFLPA 只解析到 {len(entities)} 家企业，网页可能已改版")
+
+    # 说明文字只放在 Programs / Remarks：Details 会参与关键词匹配，放进去会造成误命中
+    out = pd.DataFrame([{
+        "Name": e["name"],
+        "Aliases": _join_unique(e["aliases"]),
+        "Type": "实体",
+        "Programs": "US (UFLPA Entity List) - 涉疆强迫劳动，禁止输美 - " + _join_unique(e["sections"], ", "),
+        "Country": "",
+        "Details": "",
+        "Source_Agency": "USA - UFLPA Entity List",
+        "Source_List": "UFLPA Entity List",
+        "UID": f"UFLPA_{key}",
+        "Remarks": _join_unique(["Effective: " + _join_unique(e["dates"], ", ")] + e["notes"]),
+        "Raw_Record_ID": f"UFLPA_{key}",
+    } for key, e in entities.items()], columns=STANDARD_COLS)
+    return _norm_df(out)
+
+# =====================================================================
 # 修复的UK数据抓取 - 解决索引赋值问题
 # =====================================================================
 def fetch_uk_ofsi(session: requests.Session) -> pd.DataFrame:
@@ -604,7 +694,7 @@ def main():
     session = make_session()
     strict = os.getenv("STRICT", "1").strip().lower() in ("1", "true", "yes")
 
-    print("🚀 开始构建全球制裁数据库 (USA-CSL + UK + UN + EU) - 完全全量数据模式...")
+    print("🚀 开始构建全球制裁数据库 (USA-CSL + USA-UFLPA + UK + UN + EU) - 完全全量数据模式...")
     frames = {}
 
     try:
@@ -613,6 +703,13 @@ def main():
     except Exception as e:
         print(f"❌ USA CSL 抓取失败: {e}")
         frames["CSL"] = _empty_standard_df()
+
+    try:
+        frames["UFLPA"] = fetch_usa_uflpa(session)
+        print(f"✅ USA UFLPA 原始记录数: {len(frames['UFLPA'])} 个")
+    except Exception as e:
+        print(f"❌ USA UFLPA 抓取失败: {e}")
+        frames["UFLPA"] = _empty_standard_df()
 
     try:
         frames["UK"] = fetch_uk_ofsi(session)
@@ -671,10 +768,12 @@ def main():
     
     print("\n📈 各数据源最终统计:")
     source_stats = {}
-    for source in ["CSL", "UK", "UN", "EU"]:
+    for source in ["CSL", "UFLPA", "UK", "UN", "EU"]:
         # 基于Source_Agency来统计
         if source == "CSL":
             count = len(all_data[all_data["Source_Agency"].str.contains("USA.*Consolidated", na=False, regex=True)])
+        elif source == "UFLPA":
+            count = len(all_data[all_data["Source_Agency"].str.contains("UFLPA", na=False, regex=False)])
         elif source == "UK":
             count = len(all_data[all_data["Source_Agency"].str.contains("UK.*Sanctions", na=False, regex=True)])
         elif source == "UN":
